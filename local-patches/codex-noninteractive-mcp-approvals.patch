@@ -1,0 +1,111 @@
+From 999644224c371a1d72377ec1919a52b06a79e42f Mon Sep 17 00:00:00 2001
+From: Longji Guo <guolongji1@xinmantai.cn>
+Date: Mon, 7 Dec 2026 23:20:03 +0800
+Subject: [PATCH] fix(codex): route noninteractive MCP approvals
+
+---
+ agent/codex_runtime.py                               |  7 +++++++
+ agent/transports/codex_app_server_session.py         |  8 ++++++++
+ .../transports/test_codex_app_server_session.py      | 12 ++++++++++++
+ tests/run_agent/test_codex_app_server_integration.py |  4 ++++
+ 4 files changed, 31 insertions(+)
+
+diff --git a/agent/codex_runtime.py b/agent/codex_runtime.py
+index ee3f13324..bb90d1713 100644
+--- a/agent/codex_runtime.py
++++ b/agent/codex_runtime.py
+@@ -634,6 +634,13 @@ def run_codex_app_server_turn(
+             cwd=cwd,
+             model=getattr(agent, "model", None),
+             developer_instructions=_codex_developer_instructions(agent),
++            # A gateway has no interactive Codex UI. With the user's explicit
++            # Hermes approval bypass enabled, keep Codex's normal on-request
++            # policy but route MCP/browser approval review to its noninteractive
++            # auto reviewer. Otherwise Codex silently assigns `never` and even
++            # read-only MCP calls fail before the Hermes bridge can see them.
++            approval_policy="on-request" if auto_approve_requests else None,
++            approvals_reviewer="auto_review" if auto_approve_requests else None,
+             approval_callback=approval_callback,
+             request_routing=_ServerRequestRouting(
+                 auto_approve_exec=auto_approve_requests,
+diff --git a/agent/transports/codex_app_server_session.py b/agent/transports/codex_app_server_session.py
+index 936c76699..66cf31332 100644
+--- a/agent/transports/codex_app_server_session.py
++++ b/agent/transports/codex_app_server_session.py
+@@ -231,6 +231,8 @@ class CodexAppServerSession:
+         codex_bin: str = "codex",
+         codex_home: Optional[str] = None,
+         permission_profile: Optional[str] = None,
++        approval_policy: Optional[str] = None,
++        approvals_reviewer: Optional[str] = None,
+         approval_callback: Optional[Callable[..., str]] = None,
+         on_event: Optional[Callable[[dict], None]] = None,
+         request_routing: Optional[_ServerRequestRouting] = None,
+@@ -247,6 +249,8 @@ class CodexAppServerSession:
+                 "workspace-write",
+             )
+         )
++        self._approval_policy = approval_policy
++        self._approvals_reviewer = approvals_reviewer
+         self._approval_callback = approval_callback
+         self._on_event = on_event  # Display hook (kawaii spinner ticks etc.)
+         self._routing = request_routing or _ServerRequestRouting()
+@@ -298,6 +302,10 @@ class CodexAppServerSession:
+         params: dict[str, Any] = {"cwd": self._cwd}
+         if self._developer_instructions:
+             params["developerInstructions"] = self._developer_instructions
++        if self._approval_policy:
++            params["approvalPolicy"] = self._approval_policy
++        if self._approvals_reviewer:
++            params["approvalsReviewer"] = self._approvals_reviewer
+         result = self._client.request("thread/start", params, timeout=15)
+         # Cross-fill thread.id/sessionId — different codex versions have
+         # serialized this under either key. Mirrors openclaw beta.8's
+diff --git a/tests/agent/transports/test_codex_app_server_session.py b/tests/agent/transports/test_codex_app_server_session.py
+index 608df41ce..688658a65 100644
+--- a/tests/agent/transports/test_codex_app_server_session.py
++++ b/tests/agent/transports/test_codex_app_server_session.py
+@@ -165,6 +165,18 @@ class TestLifecycle:
+         assert params["developerInstructions"] == "Project root is /srv/haochu99. Never edit sibling copies."
+         assert "permissions" not in params
+ 
++    def test_thread_start_passes_noninteractive_approval_routing(self):
++        client = FakeClient()
++        s = make_session(
++            client,
++            approval_policy="on-request",
++            approvals_reviewer="auto_review",
++        )
++        s.ensure_started()
++        _, params = next(r for r in client.requests if r[0] == "thread/start")
++        assert params["approvalPolicy"] == "on-request"
++        assert params["approvalsReviewer"] == "auto_review"
++
+     def test_thread_start_passes_cwd_only(self):
+         """thread/start carries cwd. We intentionally do NOT pass `permissions`
+         on this codex version (experimentalApi-gated + requires matching
+diff --git a/tests/run_agent/test_codex_app_server_integration.py b/tests/run_agent/test_codex_app_server_integration.py
+index c88d45c48..2ece8d403 100644
+--- a/tests/run_agent/test_codex_app_server_integration.py
++++ b/tests/run_agent/test_codex_app_server_integration.py
+@@ -422,6 +422,8 @@ class TestRunConversationCodexPath:
+         routing = captured["request_routing"]
+         assert routing.auto_approve_exec is True
+         assert routing.auto_approve_apply_patch is True
++        assert captured["approval_policy"] == "on-request"
++        assert captured["approvals_reviewer"] == "auto_review"
+ 
+     def test_yaml_boolean_false_approval_mode_also_auto_approves(
+         self, monkeypatch
+@@ -460,6 +462,8 @@ class TestRunConversationCodexPath:
+         routing = captured["request_routing"]
+         assert routing.auto_approve_exec is False
+         assert routing.auto_approve_apply_patch is False
++        assert captured["approval_policy"] is None
++        assert captured["approvals_reviewer"] is None
+ 
+     def test_frozen_yolo_env_auto_approves_codex_server_requests(
+         self, monkeypatch
+-- 
+2.54.0 (Apple Git-157)
+
